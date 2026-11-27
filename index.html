@@ -1,0 +1,1886 @@
+<!DOCTYPE html>
+<html lang="fi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>HSL Bussit Live – Reaaliaikainen bussikartta</title>
+    <meta name="description" content="Seuraa kaikkia HSL-busseja reaaliajassa kartalla. Tarkista linja, määränpää, kylkinumero ja aikataulutilanne sekunnin tarkkuudella.">
+
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Google Fonts: Inter & JetBrains Mono -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@600;700;800&display=swap" rel="stylesheet">
+
+    <!-- Leaflet 1.9.4 CSS & JS -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" crossorigin="anonymous" referrerpolicy="no-referrer" />
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+
+    <!-- Eclipse Paho MQTT JavaScript Client -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+
+    <!-- Protobuf.js GTFS-RT varayhteyttä varten -->
+    <script src="https://cdn.jsdelivr.net/npm/protobufjs@7.2.6/dist/protobuf.min.js"></script>
+
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                        mono: ['JetBrains Mono', 'monospace'],
+                    },
+                    colors: {
+                        hsl: {
+                            blue: '#007AC9',
+                            darkBlue: '#005A9C',
+                            lightBlue: '#E5F2FA',
+                            orange: '#FF6319',
+                            green: '#00985F',
+                            red: '#DC0451',
+                            yellow: '#FED100'
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+
+    <style>
+        html, body {
+            height: 100vh;
+            width: 100vw;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            font-family: 'Inter', sans-serif;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        /* Koko ruudun karttakontti */
+        #map {
+            height: 100vh;
+            width: 100vw;
+            position: fixed;
+            top: 0;
+            left: 0;
+            z-index: 1;
+            background-color: #e2e8f0;
+            transition: background-color 0.3s ease;
+        }
+
+        .dark #map {
+            background-color: #0b1120;
+        }
+
+        /* Tumman tilan karttatiilisuodatin */
+        .dark .leaflet-tile-pane {
+            filter: invert(100%) hue-rotate(185deg) brightness(92%) contrast(94%) saturate(85%);
+        }
+
+        /* Poistetaan Leaflet-divIconin oletustausta */
+        .bus-div-icon {
+            background: transparent !important;
+            border: none !important;
+            will-change: transform;
+        }
+
+        /* Bussimarkkerin kääre */
+        .bus-marker-wrapper {
+            position: relative;
+            width: 54px;
+            height: 54px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
+            will-change: transform;
+        }
+
+        .bus-marker-wrapper:hover {
+            transform: scale(1.18);
+            z-index: 1000 !important;
+        }
+
+        .bus-marker-wrapper.selected {
+            transform: scale(1.28);
+            z-index: 2000 !important;
+        }
+
+        /* Bussipilleri */
+        .bus-pill {
+            position: relative;
+            background: linear-gradient(180deg, #0085db 0%, #006bb3 100%);
+            color: #ffffff;
+            font-weight: 800;
+            font-size: 11px;
+            line-height: 1;
+            padding: 4.5px 8px;
+            border-radius: 9999px;
+            border: 2px solid #ffffff;
+            box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.2);
+            white-space: nowrap;
+            z-index: 2;
+            letter-spacing: -0.02em;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .dark .bus-pill {
+            border-color: #0f172a;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.65);
+        }
+
+        .bus-marker-wrapper.selected .bus-pill {
+            box-shadow: 0 0 0 4px rgba(0, 122, 201, 0.45), 0 6px 16px rgba(0, 0, 0, 0.45);
+            border-color: #FED100;
+        }
+
+        /* Runkolinjojen oranssi tunnusväri */
+        .bus-pill.trunk-line {
+            background: linear-gradient(180deg, #ff702b 0%, #FF6319 100%);
+        }
+
+        .bus-marker-wrapper.selected .bus-pill.trunk-line {
+            box-shadow: 0 0 0 4px rgba(255, 99, 25, 0.45), 0 6px 16px rgba(0, 0, 0, 0.45);
+        }
+
+        /* Aikataulutilan merkkivalo */
+        .status-dot-indicator {
+            width: 6.5px;
+            height: 6.5px;
+            border-radius: 9999px;
+            flex-shrink: 0;
+            box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+        }
+        .status-dot-late { background-color: #ff2a70; }
+        .status-dot-early { background-color: #FED100; }
+        .status-dot-ontime { background-color: #22c55e; }
+
+        /* 60 fps -suuntanuolirengas */
+        .bus-heading-ring {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 54px;
+            height: 54px;
+            pointer-events: none;
+            z-index: 1;
+            will-change: transform;
+        }
+
+        .bus-heading-arrow {
+            position: absolute;
+            top: 1px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 0;
+            height: 0;
+            border-left: 5px solid transparent;
+            border-right: 5px solid transparent;
+            border-bottom: 8.5px solid #004c80;
+            filter: drop-shadow(0 -1px 1.5px rgba(255, 255, 255, 0.95));
+        }
+
+        .dark .bus-heading-arrow {
+            border-bottom-color: #38bdf8;
+            filter: drop-shadow(0 -1px 2px rgba(15, 23, 42, 0.95));
+        }
+
+        .bus-pill.trunk-line + .bus-heading-ring .bus-heading-arrow {
+            border-bottom-color: #b83b00;
+        }
+
+        .dark .bus-pill.trunk-line + .bus-heading-ring .bus-heading-arrow {
+            border-bottom-color: #fb923c;
+        }
+
+        /* Valitun bussin pulssirengas */
+        .selected-pulse {
+            position: absolute;
+            width: 56px;
+            height: 56px;
+            border-radius: 50%;
+            background: rgba(0, 122, 201, 0.35);
+            animation: pulseRing 1.8s infinite cubic-bezier(0.22, 1, 0.36, 1);
+            z-index: 0;
+        }
+
+        @keyframes pulseRing {
+            0% { transform: scale(0.68); opacity: 0.95; }
+            100% { transform: scale(1.75); opacity: 0; }
+        }
+
+        /* Leaflet-kontrollien viimeistely */
+        .leaflet-control-zoom {
+            border: none !important;
+            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.14) !important;
+            border-radius: 14px !important;
+            overflow: hidden;
+            margin-right: 14px !important;
+            margin-bottom: 18px !important;
+        }
+        .leaflet-control-zoom a {
+            width: 38px !important;
+            height: 38px !important;
+            line-height: 38px !important;
+            font-size: 18px !important;
+            font-weight: 700 !important;
+            color: #1e293b !important;
+            background-color: rgba(255, 255, 255, 0.92) !important;
+            backdrop-filter: blur(8px);
+            transition: background-color 0.15s ease;
+        }
+        .leaflet-control-zoom a:hover {
+            background-color: #f1f5f9 !important;
+        }
+        .dark .leaflet-control-zoom a {
+            background-color: rgba(15, 23, 42, 0.92) !important;
+            color: #f8fafc !important;
+            border-bottom-color: #334155 !important;
+        }
+        .dark .leaflet-control-zoom a:hover {
+            background-color: #1e293b !important;
+        }
+
+        .leaflet-control-attribution {
+            font-size: 10px !important;
+            padding: 2px 8px !important;
+            background: rgba(255, 255, 255, 0.85) !important;
+            backdrop-filter: blur(6px);
+            border-top-left-radius: 10px;
+        }
+        .dark .leaflet-control-attribution {
+            background: rgba(15, 23, 42, 0.85) !important;
+            color: #94a3b8 !important;
+        }
+        .dark .leaflet-control-attribution a {
+            color: #38bdf8 !important;
+        }
+
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    </style>
+</head>
+<body class="bg-slate-100 text-slate-900 antialiased selection:bg-hsl-blue selection:text-white">
+
+    <!-- Koko ruudun kartta -->
+    <div id="map"></div>
+
+    <!-- Yläpalkki: Brändi, live-tilastot, monihaku, elävä osumalista ja suodattimet -->
+    <header class="fixed top-0 left-0 right-0 z-[1000] pointer-events-none p-3 sm:p-4 flex flex-col gap-2 max-w-screen-2xl mx-auto">
+        <div class="flex flex-col lg:flex-row lg:items-start justify-between gap-2.5">
+            
+            <!-- Vasen lohko: Otsikko, yhteystila ja live-laskuri -->
+            <div class="pointer-events-auto bg-white/92 dark:bg-slate-900/92 backdrop-blur-xl shadow-lg border border-slate-200/80 dark:border-slate-800/90 rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                <div class="flex items-center gap-2.5">
+                    <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-hsl-blue to-hsl-darkBlue flex items-center justify-center text-white shadow-sm shrink-0">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M8 6v6"/><path d="M15 6v6"/><path d="M2 12h19.6"/><path d="M18 18h3s.5-1.7.8-2.8c.1-.4.2-.8.2-1.2 0-.4-.1-.8-.2-1.2l-1.4-5C20.1 6.8 19.1 6 18 6H4a2 2 0 0 0-2 2v10h3"/><circle cx="7" cy="18" r="2"/><path d="M9 18h5"/><circle cx="16" cy="18" r="2"/>
+                        </svg>
+                    </div>
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h1 class="font-extrabold text-base sm:text-lg tracking-tight text-slate-900 dark:text-white leading-none">HSL Bussit Live</h1>
+                            <span id="mode-badge" class="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-hsl-blue/10 text-hsl-blue dark:bg-hsl-blue/20 dark:text-sky-400">Live</span>
+                        </div>
+                        <div class="flex items-center gap-1.5 mt-1">
+                            <span id="status-dot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
+                            <span id="status-text" class="text-xs font-medium text-slate-600 dark:text-slate-300 truncate max-w-[205px] sm:max-w-[260px]">Yhdistetään HSL-palvelimeen...</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tilanvaihtonappi & bussilaskuri -->
+                <div class="flex items-center gap-2.5 ml-auto">
+                    <button id="toggle-demo-btn" class="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-amber-100/90 hover:bg-amber-200 text-amber-900 dark:bg-amber-900/50 dark:hover:bg-amber-900/80 dark:text-amber-200 border border-amber-300/70 dark:border-amber-700/60 transition shrink-0">
+                        Demo-tila
+                    </button>
+                    <button id="retry-live-btn" class="hidden px-2.5 py-1.5 rounded-xl text-xs font-bold bg-hsl-blue hover:bg-hsl-darkBlue text-white shadow-sm transition shrink-0">
+                        Live MQTT
+                    </button>
+
+                    <div class="border-l border-slate-200 dark:border-slate-700/80 pl-3 text-right">
+                        <div id="bus-count" class="font-mono text-sm sm:text-base font-extrabold text-hsl-blue dark:text-sky-400 leading-none tabular-nums">0</div>
+                        <div class="text-[10px] font-medium text-slate-500 dark:text-slate-400 mt-0.5">kartalla</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Oikea lohko: Monihaku, elävä osumalista, suodattimet ja karttatoiminnot -->
+            <div class="pointer-events-auto flex flex-col gap-2 lg:items-end">
+                <div class="flex items-center gap-2 w-full lg:w-auto">
+                    <!-- Hakukenttä + elävä hakutuloslista -->
+                    <div class="relative flex-1 lg:w-80 xl:w-96" id="search-container">
+                        <div class="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                        </div>
+                        <input 
+                            type="text" 
+                            id="search-input" 
+                            autocomplete="off"
+                            placeholder="Hae linjaa, määränpäätä, #kylkinumeroa tai liikennöitsijää..." 
+                            class="w-full pl-10 pr-9 py-2.5 bg-white/92 dark:bg-slate-900/92 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800/90 rounded-2xl text-sm font-medium text-slate-900 dark:text-white placeholder-slate-400 shadow-lg focus:outline-none focus:ring-2 focus:ring-hsl-blue transition"
+                        >
+                        <button id="clear-search" class="hidden absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition" title="Tyhjennä haku">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+                        </button>
+
+                        <!-- Elävä hakutuloslista -->
+                        <div id="search-results-dropdown" class="hidden absolute left-0 right-0 mt-1.5 bg-white/95 dark:bg-slate-900/95 backdrop-blur-2xl border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden z-[1150]">
+                            <div class="px-3.5 py-2 bg-slate-50/90 dark:bg-slate-800/80 border-b border-slate-200/70 dark:border-slate-700/70 flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                                <span id="search-match-counter">Näytetään 0 / 0 bussia</span>
+                                <span class="text-[10px] opacity-80">Enter = kohdista</span>
+                            </div>
+                            <div id="search-results-list" class="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+                                <!-- Hakutulokset renderöidään dynaamisesti -->
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Oma sijainti -painike -->
+                    <button id="locate-btn" title="Keskitä omaan sijaintiin" class="p-2.5 bg-white/92 dark:bg-slate-900/92 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800/90 rounded-2xl shadow-lg text-slate-700 dark:text-slate-200 hover:text-hsl-blue dark:hover:text-sky-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition shrink-0">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+                    </button>
+
+                    <!-- Tumma/Vaalea karttateema -painike -->
+                    <button id="theme-btn" title="Vaihda kartan väriteemaa" class="p-2.5 bg-white/92 dark:bg-slate-900/92 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800/90 rounded-2xl shadow-lg text-slate-700 dark:text-slate-200 hover:text-hsl-blue dark:hover:text-sky-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition shrink-0">
+                        <svg id="theme-icon-moon" xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+                        <svg id="theme-icon-sun" xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                    </button>
+
+                    <!-- Tietoa-modaali -painike -->
+                    <button id="info-btn" title="Tietoa sovelluksesta" class="p-2.5 bg-white/92 dark:bg-slate-900/92 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800/90 rounded-2xl shadow-lg text-slate-700 dark:text-slate-200 hover:text-hsl-blue dark:hover:text-sky-400 hover:bg-slate-50 dark:hover:bg-slate-800 transition shrink-0">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                    </button>
+                </div>
+
+                <!-- Suodatinpillerit + Osumalaskuri -->
+                <div class="flex items-center gap-2 overflow-x-auto no-scrollbar max-w-full">
+                    <div class="bg-white/92 dark:bg-slate-900/92 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800/90 rounded-2xl p-1 shadow-lg flex items-center gap-1 shrink-0">
+                        <button data-filter="all" class="filter-btn active px-2.5 py-1.5 rounded-xl text-xs font-semibold transition bg-hsl-blue text-white shadow-sm">
+                            Kaikki
+                        </button>
+                        <button data-filter="trunk" class="filter-btn px-2.5 py-1.5 rounded-xl text-xs font-semibold transition text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5">
+                            <span class="w-2 h-2 rounded-full bg-hsl-orange"></span>
+                            Runkolinjat
+                        </button>
+                        <button data-filter="late" class="filter-btn px-2.5 py-1.5 rounded-xl text-xs font-semibold transition text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5">
+                            <span class="w-2 h-2 rounded-full bg-hsl-red"></span>
+                            Myöhässä
+                        </button>
+                        <button data-filter="ontime" class="filter-btn px-2.5 py-1.5 rounded-xl text-xs font-semibold transition text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5">
+                            <span class="w-2 h-2 rounded-full bg-hsl-green"></span>
+                            Aikataulussa
+                        </button>
+                    </div>
+
+                    <div id="filter-status-pill" class="hidden sm:flex items-center px-3 py-1.5 bg-white/90 dark:bg-slate-900/90 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800/90 rounded-2xl shadow-lg text-[11px] font-semibold text-slate-600 dark:text-slate-300 shrink-0 tabular-nums">
+                        Näytetään 0 / 0 bussia
+                    </div>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <!-- Kelluva ilmoitusviesti (Toast) -->
+    <div id="toast-message" class="fixed top-44 sm:top-28 left-1/2 -translate-x-1/2 z-[1100] pointer-events-none opacity-0 transition-opacity duration-300">
+        <div class="bg-slate-900/95 text-white text-xs font-semibold px-4 py-2.5 rounded-full shadow-xl backdrop-blur-md flex items-center gap-2 border border-slate-700/80">
+            <span id="toast-text"></span>
+        </div>
+    </div>
+
+    <!-- Valitun bussin lasimainen seurantakortti (ei kalustomerkkejä) -->
+    <aside id="bus-detail-card" class="fixed bottom-4 left-3 right-3 sm:left-4 sm:right-auto sm:bottom-16 sm:w-[400px] z-[1050] transform translate-y-[145%] transition-transform duration-300 ease-out">
+        <div class="bg-white/95 dark:bg-slate-900/95 backdrop-blur-2xl border border-slate-200/90 dark:border-slate-800 rounded-3xl shadow-2xl overflow-hidden">
+            
+            <!-- Kortin yläosa: Linjatunnus ja määränpää -->
+            <div id="card-header-bg" class="bg-hsl-blue text-white p-4 relative transition-colors">
+                <div class="flex items-start justify-between gap-3">
+                    <div class="flex items-center gap-3">
+                        <div class="bg-white text-hsl-blue font-black text-xl sm:text-2xl px-3.5 py-1.5 rounded-2xl shadow-sm tracking-tight min-w-[3.75rem] text-center" id="detail-line">
+                            550
+                        </div>
+                        <div>
+                            <div class="text-[11px] font-bold uppercase tracking-wider text-white/80" id="detail-dest-label">Määränpää</div>
+                            <div class="text-sm sm:text-base font-bold leading-snug text-white" id="detail-destination">Itäkeskus (M)</div>
+                        </div>
+                    </div>
+                    <button id="close-detail-btn" class="p-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white transition" title="Sulje tiedot">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Kortin tietosisältö -->
+            <div class="p-4 space-y-3">
+                
+                <!-- Kylkinumero & Liikennöitsijä + Nopeus & Suunta -->
+                <div class="grid grid-cols-2 gap-2.5">
+                    <div class="bg-slate-50/90 dark:bg-slate-800/75 border border-slate-200/70 dark:border-slate-700/70 rounded-2xl p-3">
+                        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Kylkinumero</div>
+                        <div class="font-mono text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight mt-0.5 tabular-nums" id="detail-veh">
+                            #1428
+                        </div>
+                        <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 truncate mt-0.5" id="detail-operator">
+                            Nobina Finland Oy
+                        </div>
+                    </div>
+
+                    <div class="bg-slate-50/90 dark:bg-slate-800/75 border border-slate-200/70 dark:border-slate-700/70 rounded-2xl p-3">
+                        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Nopeus & Suunta</div>
+                        <div class="flex items-baseline gap-1.5 mt-0.5">
+                            <span class="font-mono text-2xl font-extrabold text-slate-900 dark:text-white tabular-nums" id="detail-speed">0</span>
+                            <span class="text-xs font-bold text-slate-500">km/h</span>
+                        </div>
+                        <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-0.5" id="detail-heading">
+                            0° (P)
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tarkka aikataulupoikkeama -->
+                <div id="detail-schedule-box" class="rounded-2xl p-3.5 border flex items-center justify-between gap-3 transition-colors bg-emerald-50 border-emerald-200 text-emerald-950 dark:bg-emerald-950/40 dark:border-emerald-800/60 dark:text-emerald-200">
+                    <div>
+                        <div class="text-[11px] font-bold uppercase tracking-wider opacity-75">Aikataulutilanne</div>
+                        <div class="text-base sm:text-lg font-extrabold mt-0.5 leading-tight" id="detail-schedule-text">
+                            Aikataulussa
+                        </div>
+                    </div>
+                    <div id="detail-schedule-badge" class="font-mono text-xs font-extrabold px-2.5 py-1 rounded-xl bg-white/85 dark:bg-slate-900/70 shadow-sm tabular-nums shrink-0">
+                        0 s
+                    </div>
+                </div>
+
+                <!-- Päivitysaika ja Seuraa bussia -painike -->
+                <div class="flex items-center justify-between pt-0.5 gap-2">
+                    <div class="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                        <span class="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                        <span>Päivitetty: <span id="detail-updated" class="font-semibold text-slate-700 dark:text-slate-300">juuri nyt</span></span>
+                        <span id="detail-stop-wrap" class="hidden sm:inline text-slate-400">• Pysäkki <strong id="detail-stop" class="text-slate-600 dark:text-slate-300"></strong></span>
+                    </div>
+
+                    <button id="follow-bus-btn" class="px-3.5 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-hsl-blue hover:text-white hover:border-hsl-blue transition flex items-center gap-1.5 shrink-0">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3"/><path d="M12 19v3"/><path d="M2 12h3"/><path d="M19 12h3"/></svg>
+                        <span id="follow-btn-text">Seuraa bussia</span>
+                    </button>
+                </div>
+
+            </div>
+        </div>
+    </aside>
+
+    <!-- Tietoa-modaali -->
+    <div id="info-modal" class="fixed inset-0 z-[1200] hidden items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm">
+        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div class="flex items-center justify-between">
+                <div class="flex items-center gap-2.5">
+                    <div class="w-9 h-9 rounded-xl bg-hsl-blue text-white flex items-center justify-center font-black">HSL</div>
+                    <div>
+                        <h2 class="text-lg font-extrabold text-slate-900 dark:text-white leading-tight">HSL Bussit Live</h2>
+                        <p class="text-xs text-slate-500 dark:text-slate-400">Reaaliaikainen bussiseuranta</p>
+                    </div>
+                </div>
+                <button id="close-info-btn" class="p-1.5 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+                </button>
+            </div>
+            <div class="text-sm text-slate-600 dark:text-slate-300 space-y-2.5 leading-relaxed">
+                <p>Sovellus näyttää Helsingin seudun liikenteen (HSL) bussit reaaliajassa kartalla suoraan HSL:n avoimesta <strong>High-Frequency Positioning (HFP v2)</strong> -rajapinnasta.</p>
+                <ul class="list-disc pl-5 space-y-1 text-xs">
+                    <li><strong>Klikattava tietokortti:</strong> Näet linjan, määränpään, kylkinumeron, liikennöitsijän, nopeuden sekä aikataulutilanteen sekunnin tarkkuudella.</li>
+                    <li><strong>Nopea monihaku:</strong> Yhdistä hakusanoja (esim. <code>550 Nobina</code>, <code>Lentoasema</code> tai <code>#1428</code>) ja paina <strong>Enter</strong> kohdistaaksesi kamera osumaan.</li>
+                    <li><strong>Sulava 60 fps -liike:</strong> Koordinaatti- ja suuntapäivitykset interpoloidaan pehmeästi ilman nykimistä.</li>
+                </ul>
+            </div>
+            <div class="pt-2 flex justify-end">
+                <button id="ok-info-btn" class="px-4 py-2 rounded-xl bg-hsl-blue hover:bg-hsl-darkBlue text-white text-xs font-bold transition">
+                    Sulje ikkuna
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Karttaselite (Legenda) -->
+    <div class="hidden sm:flex fixed bottom-4 left-4 z-[900] bg-white/92 dark:bg-slate-900/92 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800 rounded-2xl px-3.5 py-2 shadow-lg items-center gap-3.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+        <div class="flex items-center gap-1.5">
+            <span class="w-3 h-3 rounded-full bg-hsl-blue border border-white dark:border-slate-900 shadow-sm"></span>
+            <span>Peruslinja</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+            <span class="w-3 h-3 rounded-full bg-hsl-orange border border-white dark:border-slate-900 shadow-sm"></span>
+            <span>Runkolinja</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-[#ff2a70]"></span>
+            <span>Myöhässä</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-[#22c55e]"></span>
+            <span>Aikataulussa</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-hsl-yellow"></span>
+            <span>Etuajassa</span>
+        </div>
+    </div>
+
+    <script>
+        /**
+         * HSL Bussit Live – Optimoitu reaaliaikainen bussikartta
+         * Sisältää 60 fps -liikeinterpolaation, viewport-optimoinnin,
+         * AND-monisanahaun elävällä tuloslistalla sekä MQTT / GTFS-RT / Demo-tilan.
+         */
+
+        const OPERATORS = {
+            6: "Oy Pohjolan Liikenne Ab",
+            12: "Koiviston Auto Helsinki Oy",
+            17: "Tammelundin Liikenne Oy",
+            18: "Oy Pohjolan Liikenne Ab",
+            20: "Bus Travel Åbergin Linja Oy",
+            21: "Bus Travel Oy Reissu Ruoti",
+            22: "Nobina Finland Oy",
+            30: "Savonlinja Oy",
+            36: "Nurmijärven Linja Oy",
+            40: "Tammelundin Liikenne Oy",
+            47: "Taksikuljetus Oy",
+            50: "Reissu Ruoti",
+            51: "Korsisaari Oy",
+            54: "V-S Bussipalvelut Oy",
+            55: "Transdev Finland Oy",
+            58: "Koiviston Auto Porvoo Oy",
+            60: "Suomen Turistiauto Oy",
+            69: "Lehtimäen Liikenne Oy"
+        };
+
+        const TRUNK_LINES = new Set(['20', '30', '40', '200', '300', '400', '500', '510', '520', '530', '550', '560', '570', '600']);
+
+        const INTERPOLATION_DURATION_MS = 1050;
+        const MAX_JUMP_DEGREES = 0.015;
+
+        const state = {
+            buses: new Map(),
+            markers: new Map(),
+            selectedBusId: null,
+            followSelected: false,
+            searchQuery: '',
+            scheduleFilter: 'all',
+            isDarkMap: false,
+            userLocationMarker: null,
+            connectionMode: 'connecting', // 'connecting' | 'live-mqtt' | 'live-gtfs' | 'demo'
+            pahoClient: null,
+            gtfsInterval: null,
+            demoInterval: null,
+            fallbackTimer: null,
+            demoBuses: [],
+            lastUiUpdateTime: 0
+        };
+
+        // DOM-viittaukset
+        const elStatusDot = document.getElementById('status-dot');
+        const elStatusText = document.getElementById('status-text');
+        const elModeBadge = document.getElementById('mode-badge');
+        const elBusCount = document.getElementById('bus-count');
+        const elSearchInput = document.getElementById('search-input');
+        const elClearSearch = document.getElementById('clear-search');
+        const elSearchDropdown = document.getElementById('search-results-dropdown');
+        const elSearchMatchCounter = document.getElementById('search-match-counter');
+        const elSearchResultsList = document.getElementById('search-results-list');
+        const elFilterStatusPill = document.getElementById('filter-status-pill');
+        const elDetailCard = document.getElementById('bus-detail-card');
+        const elFollowBtn = document.getElementById('follow-bus-btn');
+        const elFollowBtnText = document.getElementById('follow-btn-text');
+        const elToggleDemoBtn = document.getElementById('toggle-demo-btn');
+        const elRetryLiveBtn = document.getElementById('retry-live-btn');
+
+        // KARTTAPOHJAN ALUSTUS (Leaflet 1.9.4 + OSM + ArcGIS-varatiilet)
+        let map;
+        function initMap() {
+            map = L.map('map', {
+                center: [60.192059, 24.945831], // Helsinki
+                zoom: 12,
+                zoomControl: false,
+                preferCanvas: true,
+                inertia: true,
+                inertiaDeceleration: 3000
+            });
+
+            L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+            const osmLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> | Data: HSL',
+                maxZoom: 19
+            });
+
+            const arcgisLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
+                attribution: 'Tiles &copy; Esri | Data: HSL',
+                maxZoom: 19
+            });
+
+            let osmErrorCount = 0;
+            let usingArcgisFallback = false;
+
+            osmLayer.on('tileerror', () => {
+                osmErrorCount++;
+                if (!usingArcgisFallback && osmErrorCount >= 3) {
+                    usingArcgisFallback = true;
+                    map.removeLayer(osmLayer);
+                    arcgisLayer.addTo(map);
+                    showToast('Vaihdettiin varakarttapohjaan (ArcGIS).');
+                }
+            });
+
+            osmLayer.addTo(map);
+
+            setTimeout(() => map.invalidateSize(), 40);
+            setTimeout(() => map.invalidateSize(), 350);
+            window.addEventListener('resize', () => map.invalidateSize());
+
+            map.on('moveend zoomend', () => {
+                syncAllMarkersVisibility();
+            });
+
+            map.on('click', () => {
+                elSearchDropdown.classList.add('hidden');
+                if (state.selectedBusId && !state.followSelected) {
+                    closeDetailCard();
+                }
+            });
+
+            map.on('dragstart', () => {
+                if (state.followSelected) {
+                    state.followSelected = false;
+                    updateFollowButtonUI();
+                    showToast('Bussin automaattinen seuranta pysäytetty');
+                }
+            });
+        }
+
+        let toastTimeout;
+        function showToast(msg) {
+            const toast = document.getElementById('toast-message');
+            const text = document.getElementById('toast-text');
+            text.textContent = msg;
+            toast.classList.remove('opacity-0');
+            clearTimeout(toastTimeout);
+            toastTimeout = setTimeout(() => {
+                toast.classList.add('opacity-0');
+            }, 3400);
+        }
+
+        function shortestAngleDiff(fromDeg, toDeg) {
+            let diff = ((toDeg - fromDeg + 540) % 360) - 180;
+            return diff < -180 ? diff + 360 : diff;
+        }
+
+        function formatSchedule(dl) {
+            if (dl === null || dl === undefined || isNaN(dl)) {
+                return {
+                    status: 'unknown',
+                    label: 'Ei aikataulutietoa',
+                    badge: '—',
+                    dotClass: 'status-dot-ontime'
+                };
+            }
+
+            const rounded = Math.round(dl);
+            const absSec = Math.abs(rounded);
+            const mins = Math.floor(absSec / 60);
+            const secs = absSec % 60;
+            const timeStr = mins > 0 ? `${mins} min ${secs} s` : `${secs} s`;
+
+            if (rounded >= -60 && rounded <= 60) {
+                const sign = rounded > 0 ? '+' : (rounded < 0 ? '-' : '');
+                return {
+                    status: 'ontime',
+                    label: 'Aikataulussa',
+                    badge: `${sign}${absSec} s`,
+                    dotClass: 'status-dot-ontime'
+                };
+            } else if (rounded > 60) {
+                return {
+                    status: 'early',
+                    label: `Etuajassa ${timeStr}`,
+                    badge: `+${timeStr}`,
+                    dotClass: 'status-dot-early'
+                };
+            } else {
+                return {
+                    status: 'late',
+                    label: `Myöhässä ${timeStr}`,
+                    badge: `-${timeStr}`,
+                    dotClass: 'status-dot-late'
+                };
+            }
+        }
+
+        function formatHeading(hdg) {
+            if (hdg === null || hdg === undefined || isNaN(hdg)) return '';
+            const normalized = ((hdg % 360) + 360) % 360;
+            const dirs = ['P', 'Ko', 'I', 'Ka', 'E', 'Lo', 'L', 'Lu'];
+            const idx = Math.round(normalized / 45) % 8;
+            return `${Math.round(normalized)}° (${dirs[idx]})`;
+        }
+
+        /**
+         * AND-MONIHAKU JA SUODATUSLOGIIKKA
+         * Tukee samanaikaisesti linjanumeroa, määränpäätä, kylkinumeroa (#1234 / 1234) ja liikennöitsijää.
+         */
+        function matchesFilters(bus) {
+            if (state.scheduleFilter === 'trunk') {
+                if (!TRUNK_LINES.has(String(bus.desi))) return false;
+            } else if (state.scheduleFilter === 'late') {
+                if (bus.dl === null || bus.dl === undefined || bus.dl >= -60) return false;
+            } else if (state.scheduleFilter === 'ontime') {
+                if (bus.dl === null || bus.dl === undefined || bus.dl < -60) return false;
+            }
+
+            if (state.searchQuery) {
+                const tokens = state.searchQuery.toLowerCase().trim().split(/\s+/).filter(Boolean);
+                const haystack = [
+                    bus.desi || '',
+                    bus.destination || '',
+                    String(bus.veh || ''),
+                    `#${bus.veh}`,
+                    bus.operatorName || ''
+                ].join(' ').toLowerCase();
+
+                for (const token of tokens) {
+                    if (!haystack.includes(token)) return false;
+                }
+            }
+
+            return true;
+        }
+
+        function getFilteredBuses() {
+            const matched = [];
+            for (const bus of state.buses.values()) {
+                if (matchesFilters(bus)) {
+                    matched.push(bus);
+                }
+            }
+            return matched;
+        }
+
+        // Päivittää elävän hakutuloslistan ja osumalaskurit
+        function renderSearchDropdownAndCounters() {
+            const totalCount = state.buses.size;
+            const matched = getFilteredBuses();
+            const matchedCount = matched.length;
+
+            elBusCount.textContent = matchedCount;
+
+            const counterText = `Näytetään ${matchedCount} / ${totalCount} bussia`;
+            elFilterStatusPill.textContent = counterText;
+            elSearchMatchCounter.textContent = counterText;
+
+            const isFocused = document.activeElement === elSearchInput;
+            const hasQuery = state.searchQuery.trim().length > 0;
+
+            if (!hasQuery && !isFocused) {
+                elSearchDropdown.classList.add('hidden');
+                return;
+            }
+
+            if (totalCount === 0) {
+                elSearchDropdown.classList.add('hidden');
+                return;
+            }
+
+            elSearchDropdown.classList.remove('hidden');
+
+            if (matchedCount === 0) {
+                elSearchResultsList.innerHTML = `
+                    <div class="px-4 py-4 text-center text-xs text-slate-500 dark:text-slate-400">
+                        Ei hakua vastaavia busseja. Kokeile esim. <span class="font-bold text-slate-700 dark:text-slate-200">550</span>, <span class="font-bold text-slate-700 dark:text-slate-200">Itäkeskus</span>, <span class="font-bold text-slate-700 dark:text-slate-200">Nobina</span> tai <span class="font-bold text-slate-700 dark:text-slate-200">#1428</span>.
+                    </div>
+                `;
+                return;
+            }
+
+            const sorted = matched.slice().sort((a, b) => {
+                const lineCmp = String(a.desi).localeCompare(String(b.desi), 'fi', { numeric: true });
+                if (lineCmp !== 0) return lineCmp;
+                return Number(a.veh) - Number(b.veh);
+            }).slice(0, 14);
+
+            elSearchResultsList.innerHTML = sorted.map((bus) => {
+                const isTrunk = TRUNK_LINES.has(String(bus.desi));
+                const sched = formatSchedule(bus.dl);
+                const pillBg = isTrunk ? 'bg-hsl-orange' : 'bg-hsl-blue';
+
+                let schedBadgeClass = 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
+                if (sched.status === 'late') schedBadgeClass = 'bg-rose-500/15 text-rose-700 dark:text-rose-300';
+                else if (sched.status === 'early') schedBadgeClass = 'bg-amber-500/15 text-amber-800 dark:text-amber-300';
+
+                return `
+                    <button type="button" data-bus-id="${bus.id}" class="search-result-item w-full text-left px-3.5 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-800/90 transition flex items-center justify-between gap-2.5">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                            <span class="${pillBg} text-white font-extrabold text-xs px-2 py-1 rounded-lg min-w-[2.6rem] text-center shrink-0">
+                                ${bus.desi}
+                            </span>
+                            <div class="min-w-0">
+                                <div class="text-xs font-bold text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+                                    <span class="font-mono text-hsl-blue dark:text-sky-400">#${bus.veh}</span>
+                                    <span>•</span>
+                                    <span class="truncate">${bus.destination || 'Linja-ajo'}</span>
+                                </div>
+                                <div class="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                    ${bus.operatorName}
+                                </div>
+                            </div>
+                        </div>
+                        <span class="font-mono text-[10px] font-bold px-2 py-0.5 rounded-md ${schedBadgeClass} shrink-0">
+                            ${sched.badge}
+                        </span>
+                    </button>
+                `;
+            }).join('');
+
+            elSearchResultsList.querySelectorAll('.search-result-item').forEach((itemBtn) => {
+                itemBtn.addEventListener('click', () => {
+                    const id = itemBtn.getAttribute('data-bus-id');
+                    focusAndSelectBus(id);
+                    elSearchDropdown.classList.add('hidden');
+                });
+            });
+        }
+
+        function focusAndSelectBus(busId) {
+            const bus = state.buses.get(busId);
+            if (!bus) return;
+            selectBus(busId);
+            state.followSelected = true;
+            updateFollowButtonUI();
+            map.flyTo([bus.currentLat, bus.currentLng], Math.max(map.getZoom(), 14), {
+                animate: true,
+                duration: 0.75
+            });
+        }
+
+        function upsertBusTelemetry(busId, payload) {
+            const now = performance.now();
+            const wallNow = Date.now();
+            const existing = state.buses.get(busId);
+
+            const targetLat = payload.lat;
+            const targetLng = payload.long;
+            const targetHdg = payload.hdg != null ? ((payload.hdg % 360) + 360) % 360 : null;
+
+            const oper = payload.oper ?? 0;
+            const veh = payload.veh ?? '0';
+            const desi = payload.desi || (existing ? existing.desi : '?');
+            const operatorName = OPERATORS[oper] || `Liikennöitsijä #${oper}`;
+
+            if (!existing) {
+                state.buses.set(busId, {
+                    id: busId,
+                    oper: oper,
+                    operatorName: operatorName,
+                    veh: veh,
+                    desi: desi,
+                    destination: payload.destination || '',
+                    spdKmh: payload.spdKmh ?? 0,
+                    dl: payload.dl,
+                    stop: payload.stop || '',
+                    dir: payload.dir || '',
+                    start: payload.start || '',
+                    lastSeen: wallNow,
+
+                    startLat: targetLat,
+                    startLng: targetLng,
+                    targetLat: targetLat,
+                    targetLng: targetLng,
+                    currentLat: targetLat,
+                    currentLng: targetLng,
+
+                    startHdg: targetHdg ?? 0,
+                    targetHdg: targetHdg ?? 0,
+                    currentHdg: targetHdg ?? 0,
+                    hasHeading: targetHdg !== null,
+
+                    animStartTime: now,
+                    animDuration: INTERPOLATION_DURATION_MS
+                });
+            } else {
+                const timeSinceLastUpdate = now - existing.animStartTime;
+                const dLat = Math.abs(targetLat - existing.currentLat);
+                const dLng = Math.abs(targetLng - existing.currentLng);
+                const isLargeJump = dLat > MAX_JUMP_DEGREES || dLng > MAX_JUMP_DEGREES;
+
+                existing.oper = oper;
+                existing.operatorName = operatorName;
+                existing.veh = veh;
+                existing.desi = desi;
+                if (payload.destination) existing.destination = payload.destination;
+                existing.spdKmh = payload.spdKmh ?? existing.spdKmh;
+                existing.dl = payload.dl !== undefined ? payload.dl : existing.dl;
+                existing.stop = payload.stop || existing.stop;
+                existing.dir = payload.dir || existing.dir;
+                existing.start = payload.start || existing.start;
+                existing.lastSeen = wallNow;
+
+                if (isLargeJump) {
+                    existing.startLat = targetLat;
+                    existing.startLng = targetLng;
+                    existing.currentLat = targetLat;
+                    existing.currentLng = targetLng;
+                } else {
+                    existing.startLat = existing.currentLat;
+                    existing.startLng = existing.currentLng;
+                }
+
+                existing.targetLat = targetLat;
+                existing.targetLng = targetLng;
+
+                if (targetHdg !== null) {
+                    if (!existing.hasHeading || isLargeJump) {
+                        existing.startHdg = targetHdg;
+                        existing.currentHdg = targetHdg;
+                    } else {
+                        existing.startHdg = existing.currentHdg;
+                    }
+                    existing.targetHdg = targetHdg;
+                    existing.hasHeading = true;
+                }
+
+                existing.animStartTime = now;
+                existing.animDuration = Math.min(Math.max(timeSinceLastUpdate, 750), 2200);
+            }
+        }
+
+        function createBusIconHTML(bus, isSelected) {
+            const sched = formatSchedule(bus.dl);
+            const isTrunk = TRUNK_LINES.has(String(bus.desi));
+            const hdg = bus.currentHdg || 0;
+
+            return `
+                <div class="bus-marker-wrapper ${isSelected ? 'selected' : ''}">
+                    ${isSelected ? '<div class="selected-pulse"></div>' : ''}
+                    <div class="bus-pill ${isTrunk ? 'trunk-line' : ''}">
+                        <span>${bus.desi || '?'}</span>
+                        <span class="status-dot-indicator ${sched.dotClass}"></span>
+                    </div>
+                    ${bus.hasHeading ? `
+                        <div class="bus-heading-ring" style="transform: rotate(${hdg.toFixed(1)}deg);">
+                            <div class="bus-heading-arrow"></div>
+                        </div>
+                    ` : ''}
+                </div>
+            `;
+        }
+
+        function ensureMarker(bus, isSelected) {
+            let marker = state.markers.get(bus.id);
+            const sched = formatSchedule(bus.dl);
+            const visualSignature = `${bus.desi}_${isSelected}_${sched.dotClass}_${bus.hasHeading}`;
+
+            if (!marker) {
+                const icon = L.divIcon({
+                    className: 'bus-div-icon',
+                    html: createBusIconHTML(bus, isSelected),
+                    iconSize: [54, 54],
+                    iconAnchor: [27, 27]
+                });
+
+                marker = L.marker([bus.currentLat, bus.currentLng], {
+                    icon: icon,
+                    zIndexOffset: isSelected ? 2000 : (TRUNK_LINES.has(String(bus.desi)) ? 200 : 0)
+                });
+
+                marker.on('click', (e) => {
+                    L.DomEvent.stopPropagation(e);
+                    selectBus(bus.id);
+                });
+
+                marker.addTo(map);
+                marker._visualSignature = visualSignature;
+                state.markers.set(bus.id, marker);
+            } else {
+                marker.setZIndexOffset(isSelected ? 2000 : (TRUNK_LINES.has(String(bus.desi)) ? 200 : 0));
+                if (marker._visualSignature !== visualSignature) {
+                    marker.setIcon(L.divIcon({
+                        className: 'bus-div-icon',
+                        html: createBusIconHTML(bus, isSelected),
+                        iconSize: [54, 54],
+                        iconAnchor: [27, 27]
+                    }));
+                    marker._visualSignature = visualSignature;
+                }
+            }
+            return marker;
+        }
+
+        // SULAVA 60 FPS LIIKEINTERPOLAATIO & VIEWPORT-OPTIMOINTI
+        function animationLoop(now) {
+            if (!map) {
+                requestAnimationFrame(animationLoop);
+                return;
+            }
+
+            const bounds = map.getBounds().pad(0.2);
+            let visibleCount = 0;
+
+            for (const [busId, bus] of state.buses.entries()) {
+                const elapsed = now - bus.animStartTime;
+                const rawT = bus.animDuration > 0 ? elapsed / bus.animDuration : 1;
+                const t = Math.max(0, Math.min(rawT, 1.05));
+
+                bus.currentLat = bus.startLat + (bus.targetLat - bus.startLat) * t;
+                bus.currentLng = bus.startLng + (bus.targetLng - bus.startLng) * t;
+
+                if (bus.hasHeading) {
+                    const angleDelta = shortestAngleDiff(bus.startHdg, bus.targetHdg);
+                    bus.currentHdg = (bus.startHdg + angleDelta * Math.min(t, 1) + 360) % 360;
+                }
+
+                const passesFilter = matchesFilters(bus);
+                if (!passesFilter) {
+                    const existingMarker = state.markers.get(busId);
+                    if (existingMarker) {
+                        map.removeLayer(existingMarker);
+                        state.markers.delete(busId);
+                    }
+                    continue;
+                }
+
+                visibleCount++;
+
+                const isSelected = state.selectedBusId === busId;
+                const isInViewport = isSelected || bounds.contains([bus.currentLat, bus.currentLng]);
+
+                if (!isInViewport) {
+                    const existingMarker = state.markers.get(busId);
+                    if (existingMarker) {
+                        map.removeLayer(existingMarker);
+                        state.markers.delete(busId);
+                    }
+                    continue;
+                }
+
+                const marker = ensureMarker(bus, isSelected);
+                marker.setLatLng([bus.currentLat, bus.currentLng]);
+
+                if (bus.hasHeading) {
+                    const el = marker.getElement();
+                    if (el) {
+                        const ring = el.querySelector('.bus-heading-ring');
+                        if (ring) {
+                            ring.style.transform = `rotate(${bus.currentHdg.toFixed(1)}deg)`;
+                        }
+                    }
+                }
+
+                if (isSelected && state.followSelected) {
+                    map.setView([bus.currentLat, bus.currentLng], map.getZoom(), { animate: false });
+                }
+            }
+
+            if (now - state.lastUiUpdateTime > 300) {
+                state.lastUiUpdateTime = now;
+                elBusCount.textContent = visibleCount;
+                elFilterStatusPill.textContent = `Näytetään ${visibleCount} / ${state.buses.size} bussia`;
+
+                if (state.selectedBusId) {
+                    updateDetailCard();
+                }
+            }
+
+            requestAnimationFrame(animationLoop);
+        }
+
+        function syncAllMarkersVisibility() {
+            const bounds = map.getBounds().pad(0.2);
+            for (const [busId, bus] of state.buses.entries()) {
+                const passes = matchesFilters(bus);
+                const existingMarker = state.markers.get(busId);
+
+                if (!passes) {
+                    if (existingMarker) {
+                        map.removeLayer(existingMarker);
+                        state.markers.delete(busId);
+                    }
+                } else {
+                    const isSelected = state.selectedBusId === busId;
+                    if (isSelected || bounds.contains([bus.currentLat, bus.currentLng])) {
+                        const marker = ensureMarker(bus, isSelected);
+                        marker.setLatLng([bus.currentLat, bus.currentLng]);
+                    }
+                }
+            }
+            renderSearchDropdownAndCounters();
+        }
+
+        // BUSSIN TIETOKORTTI
+        function selectBus(busId) {
+            const prevSelected = state.selectedBusId;
+            state.selectedBusId = busId;
+
+            if (prevSelected && prevSelected !== busId) {
+                const prevBus = state.buses.get(prevSelected);
+                if (prevBus) ensureMarker(prevBus, false);
+            }
+
+            const bus = state.buses.get(busId);
+            if (bus) {
+                ensureMarker(bus, true);
+                updateDetailCard();
+                elDetailCard.classList.remove('translate-y-[145%]');
+            }
+        }
+
+        function closeDetailCard() {
+            const prevSelected = state.selectedBusId;
+            state.selectedBusId = null;
+            state.followSelected = false;
+            updateFollowButtonUI();
+            elDetailCard.classList.add('translate-y-[145%]');
+
+            if (prevSelected) {
+                const prevBus = state.buses.get(prevSelected);
+                if (prevBus) ensureMarker(prevBus, false);
+            }
+        }
+
+        function updateDetailCard() {
+            if (!state.selectedBusId) return;
+            const bus = state.buses.get(state.selectedBusId);
+            if (!bus) {
+                closeDetailCard();
+                return;
+            }
+
+            const isTrunk = TRUNK_LINES.has(String(bus.desi));
+            const headerBg = document.getElementById('card-header-bg');
+            const detailLine = document.getElementById('detail-line');
+
+            if (isTrunk) {
+                headerBg.classList.remove('bg-hsl-blue');
+                headerBg.classList.add('bg-hsl-orange');
+                detailLine.classList.remove('text-hsl-blue');
+                detailLine.classList.add('text-hsl-orange');
+            } else {
+                headerBg.classList.remove('bg-hsl-orange');
+                headerBg.classList.add('bg-hsl-blue');
+                detailLine.classList.remove('text-hsl-orange');
+                detailLine.classList.add('text-hsl-blue');
+            }
+
+            detailLine.textContent = bus.desi || '?';
+
+            const destEl = document.getElementById('detail-destination');
+            const destLabelEl = document.getElementById('detail-dest-label');
+            if (bus.destination) {
+                destLabelEl.textContent = 'Määränpää';
+                destEl.textContent = bus.destination;
+            } else if (bus.dir) {
+                destLabelEl.textContent = 'Suunta';
+                destEl.textContent = `Suunta ${bus.dir}${bus.start ? ` (lähtö ${bus.start})` : ''}`;
+            } else {
+                destLabelEl.textContent = 'Suunta';
+                destEl.textContent = formatHeading(bus.currentHdg) || 'Liikenteessä';
+            }
+
+            document.getElementById('detail-veh').textContent = `#${bus.veh}`;
+            document.getElementById('detail-operator').textContent = bus.operatorName;
+
+            document.getElementById('detail-speed').textContent = bus.spdKmh;
+            document.getElementById('detail-heading').textContent = formatHeading(bus.currentHdg);
+
+            const stopWrap = document.getElementById('detail-stop-wrap');
+            const stopEl = document.getElementById('detail-stop');
+            if (bus.stop) {
+                stopEl.textContent = bus.stop;
+                stopWrap.classList.remove('hidden');
+            } else {
+                stopWrap.classList.add('hidden');
+            }
+
+            const sched = formatSchedule(bus.dl);
+            const schedBox = document.getElementById('detail-schedule-box');
+            const schedText = document.getElementById('detail-schedule-text');
+            const schedBadge = document.getElementById('detail-schedule-badge');
+
+            schedText.textContent = sched.label;
+            schedBadge.textContent = sched.badge;
+
+            schedBox.className = 'rounded-2xl p-3.5 border flex items-center justify-between gap-3 transition-colors';
+            if (sched.status === 'ontime') {
+                schedBox.classList.add('bg-emerald-50', 'border-emerald-200', 'text-emerald-950', 'dark:bg-emerald-950/40', 'dark:border-emerald-800/60', 'dark:text-emerald-200');
+            } else if (sched.status === 'early') {
+                schedBox.classList.add('bg-amber-50', 'border-amber-200', 'text-amber-950', 'dark:bg-amber-950/40', 'dark:border-amber-800/60', 'dark:text-amber-200');
+            } else if (sched.status === 'late') {
+                schedBox.classList.add('bg-rose-50', 'border-rose-200', 'text-rose-950', 'dark:bg-rose-950/40', 'dark:border-rose-800/60', 'dark:text-rose-200');
+            } else {
+                schedBox.classList.add('bg-slate-100', 'border-slate-200', 'text-slate-700', 'dark:bg-slate-800', 'dark:border-slate-700', 'dark:text-slate-300');
+            }
+
+            const ageSec = Math.max(0, Math.round((Date.now() - bus.lastSeen) / 1000));
+            document.getElementById('detail-updated').textContent = ageSec === 0 ? 'juuri nyt' : `${ageSec} s sitten`;
+        }
+
+        function updateFollowButtonUI() {
+            if (state.followSelected) {
+                elFollowBtn.classList.remove('bg-slate-100', 'dark:bg-slate-800', 'text-slate-700', 'dark:text-slate-200', 'border-slate-200', 'dark:border-slate-700');
+                elFollowBtn.classList.add('bg-hsl-blue', 'text-white', 'border-hsl-blue', 'shadow-md');
+                elFollowBtnText.textContent = 'Seurataan';
+            } else {
+                elFollowBtn.classList.add('bg-slate-100', 'dark:bg-slate-800', 'text-slate-700', 'dark:text-slate-200', 'border-slate-200', 'dark:border-slate-700');
+                elFollowBtn.classList.remove('bg-hsl-blue', 'text-white', 'border-hsl-blue', 'shadow-md');
+                elFollowBtnText.textContent = 'Seuraa bussia';
+            }
+        }
+
+        function clearAllBuses() {
+            for (const marker of state.markers.values()) {
+                map.removeLayer(marker);
+            }
+            state.markers.clear();
+            state.buses.clear();
+            elBusCount.textContent = '0';
+            elFilterStatusPill.textContent = 'Näytetään 0 / 0 bussia';
+        }
+
+        function setConnectionStatusUI(mode, text) {
+            state.connectionMode = mode;
+            elStatusText.textContent = text;
+
+            if (mode === 'live-mqtt' || mode === 'live-gtfs') {
+                elStatusDot.className = 'w-2 h-2 rounded-full bg-emerald-500 shrink-0';
+                elModeBadge.textContent = 'Live';
+                elModeBadge.className = 'text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
+                elToggleDemoBtn.classList.remove('hidden');
+                elRetryLiveBtn.classList.add('hidden');
+            } else if (mode === 'demo') {
+                elStatusDot.className = 'w-2 h-2 rounded-full bg-amber-500 shrink-0';
+                elModeBadge.textContent = 'Demo';
+                elModeBadge.className = 'text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300';
+                elToggleDemoBtn.classList.add('hidden');
+                elRetryLiveBtn.classList.remove('hidden');
+            } else {
+                elStatusDot.className = 'w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0';
+                elModeBadge.textContent = 'Live';
+                elModeBadge.className = 'text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-hsl-blue/10 text-hsl-blue dark:text-sky-400';
+                elToggleDemoBtn.classList.remove('hidden');
+                elRetryLiveBtn.classList.add('hidden');
+            }
+        }
+
+        // MONITASOINEN TIEDONSIIRTO (PAHO MQTT -> GTFS-RT -> LIVE-SIMULAATIO 4 s)
+        function stopAllStreams() {
+            clearTimeout(state.fallbackTimer);
+            if (state.pahoClient) {
+                try {
+                    if (state.pahoClient.isConnected()) {
+                        state.pahoClient.disconnect();
+                    }
+                } catch (e) {}
+                state.pahoClient = null;
+            }
+            if (state.gtfsInterval) {
+                clearInterval(state.gtfsInterval);
+                state.gtfsInterval = null;
+            }
+            if (state.demoInterval) {
+                clearInterval(state.demoInterval);
+                state.demoInterval = null;
+            }
+        }
+
+        function startLiveConnection() {
+            stopAllStreams();
+            clearAllBuses();
+            closeDetailCard();
+            setConnectionStatusUI('connecting', 'Yhdistetään HSL-palvelimeen...');
+
+            let receivedRealData = false;
+
+            // Kokeillaan ensisijaista MQTT-polkua (/) ja varapolkua (/mqtt)
+            const handleFirstMqttMessage = () => {
+                if (!receivedRealData) {
+                    receivedRealData = true;
+                    clearTimeout(state.fallbackTimer);
+                    if (state.demoInterval) {
+                        clearInterval(state.demoInterval);
+                        state.demoInterval = null;
+                        clearAllBuses();
+                    }
+                    setConnectionStatusUI('live-mqtt', 'Yhdistetty (HSL Live)');
+                    showToast('Yhdistetty HSL:n reaaliaikaiseen bussivirtaan!');
+                }
+            };
+
+            connectPahoMqtt('mqtt.hsl.fi', 443, '/', handleFirstMqttMessage);
+            connectPahoMqtt('mqtt.hsl.fi', 443, '/mqtt', handleFirstMqttMessage);
+
+            // 4 sekunnin aikakatkaisu -> kokeillaan GTFS-RT ja käynnistetään tarvittaessa live-simulaatio
+            state.fallbackTimer = setTimeout(async () => {
+                if (!receivedRealData) {
+                    const gtfsOk = await tryFetchGtfsRt();
+                    if (gtfsOk && !receivedRealData) {
+                        receivedRealData = true;
+                        setConnectionStatusUI('live-gtfs', 'Yhdistetty (HSL GTFS-RT Live)');
+                        state.gtfsInterval = setInterval(tryFetchGtfsRt, 3500);
+                        return;
+                    }
+
+                    if (!receivedRealData && state.connectionMode !== 'demo') {
+                        enableDemoSimulation('Demo-tila (live-simulaatio pääkaupunkiseudulla)');
+                    }
+                }
+            }, 4000);
+        }
+
+        function connectPahoMqtt(host, port, path, onFirstMessage) {
+            if (typeof Paho === 'undefined' || !Paho.MQTT) return;
+            const topic = '/hfp/v2/journey/ongoing/vp/bus/#';
+
+            try {
+                const clientId = 'hsl_web_' + Math.random().toString(16).slice(2, 10);
+                const client = new Paho.MQTT.Client(host, Number(port), path, clientId);
+                if (path === '/') state.pahoClient = client;
+
+                client.onMessageArrived = (message) => {
+                    try {
+                        const data = JSON.parse(message.payloadString);
+                        const vp = data.VP;
+                        if (!vp || vp.lat == null || vp.long == null) return;
+
+                        if (onFirstMessage) {
+                            onFirstMessage();
+                            onFirstMessage = null;
+                        }
+
+                        const oper = vp.oper ?? 0;
+                        const veh = vp.veh ?? '0';
+                        const busId = `${oper}_${veh}`;
+
+                        upsertBusTelemetry(busId, {
+                            oper: oper,
+                            veh: veh,
+                            desi: vp.desi || '?',
+                            lat: vp.lat,
+                            long: vp.long,
+                            hdg: vp.hdg,
+                            spdKmh: vp.spd != null ? Math.round(vp.spd * 3.6) : 0,
+                            dl: vp.dl,
+                            stop: vp.stop || '',
+                            dir: vp.dir || '',
+                            start: vp.start || ''
+                        });
+                    } catch (e) {}
+                };
+
+                client.onConnectionLost = () => {};
+
+                client.connect({
+                    useSSL: true,
+                    timeout: 5,
+                    mqttVersion: 4,
+                    onSuccess: () => {
+                        client.subscribe(topic, { qos: 0 });
+                    },
+                    onFailure: () => {}
+                });
+            } catch (err) {
+                console.warn('Paho MQTT init error:', err);
+            }
+        }
+
+        let gtfsRoot = null;
+        async function tryFetchGtfsRt() {
+            try {
+                if (typeof protobuf === 'undefined') return false;
+                if (!gtfsRoot) {
+                    const protoSchema = `
+                        syntax = "proto2";
+                        message FeedMessage {
+                            required FeedHeader header = 1;
+                            repeated FeedEntity entity = 2;
+                        }
+                        message FeedHeader {
+                            required string gtfs_realtime_version = 1;
+                            optional uint64 timestamp = 2;
+                        }
+                        message FeedEntity {
+                            required string id = 1;
+                            optional VehiclePosition vehicle = 4;
+                        }
+                        message VehiclePosition {
+                            optional TripDescriptor trip = 1;
+                            optional VehicleDescriptor vehicle = 8;
+                            optional Position position = 2;
+                            optional uint64 timestamp = 5;
+                            optional string stop_id = 7;
+                        }
+                        message TripDescriptor {
+                            optional string trip_id = 1;
+                            optional string route_id = 5;
+                            optional string start_time = 2;
+                        }
+                        message VehicleDescriptor {
+                            optional string id = 1;
+                            optional string label = 2;
+                        }
+                        message Position {
+                            required float latitude = 1;
+                            required float longitude = 2;
+                            optional float bearing = 3;
+                            optional float speed = 5;
+                        }
+                    `;
+                    gtfsRoot = protobuf.parse(protoSchema).root;
+                }
+
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 3500);
+                const resp = await fetch('https://realtime.hsl.fi/realtime/vehicle-positions/v2/hsl', {
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
+
+                if (!resp.ok) return false;
+                const buffer = await resp.arrayBuffer();
+                const FeedMessage = gtfsRoot.lookupType('FeedMessage');
+                const message = FeedMessage.decode(new Uint8Array(buffer));
+                const obj = FeedMessage.toObject(message);
+
+                if (!obj.entity || obj.entity.length === 0) return false;
+
+                for (const ent of obj.entity) {
+                    const v = ent.vehicle;
+                    if (!v || !v.position) continue;
+                    const routeRaw = (v.trip && v.trip.routeId) ? v.trip.routeId : '';
+                    const desi = routeRaw.replace(/^HSL:[1249]?0*/, '') || '?';
+                    const vehRaw = (v.vehicle && v.vehicle.id) ? v.vehicle.id : ent.id;
+                    const parts = String(vehRaw).split('/');
+                    const oper = parts.length > 1 ? Number(parts[0]) : 12;
+                    const veh = parts.length > 1 ? parts[1] : vehRaw;
+                    const busId = `${oper}_${veh}`;
+
+                    upsertBusTelemetry(busId, {
+                        oper: oper,
+                        veh: veh,
+                        desi: desi,
+                        lat: v.position.latitude,
+                        long: v.position.longitude,
+                        hdg: v.position.bearing ?? 0,
+                        spdKmh: v.position.speed != null ? Math.round(v.position.speed * 3.6) : 0,
+                        dl: 0,
+                        stop: v.stopId || '',
+                        start: (v.trip && v.trip.startTime) || ''
+                    });
+                }
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+
+        // REALISTINEN LIVE-SIMULAATIOTILA (Aidot HSL-linjat 550, 500, 510, 570, 600, 200, 70, 20, 40, 560)
+        function enableDemoSimulation(statusBannerText) {
+            stopAllStreams();
+            clearAllBuses();
+            setConnectionStatusUI('demo', statusBannerText || 'Demo-simulaatiotila käytössä');
+
+            const routes = [
+                {
+                    desi: '550',
+                    dest: 'Itäkeskus (M)',
+                    oper: 22, // Nobina Finland Oy
+                    vehPool: [1428, 1485, 1512],
+                    waypoints: [
+                        [60.1765, 24.8055], // Tapiola
+                        [60.1842, 24.8305], // Otaniemi
+                        [60.2055, 24.8132], // Leppävaara
+                        [60.2215, 24.8620], // Pitäjänmäki
+                        [60.2248, 24.8995], // Haaga
+                        [60.2195, 24.9485], // Käpylä
+                        [60.2242, 24.9885], // Oulunkylä
+                        [60.2285, 25.0135], // Viikki
+                        [60.2102, 25.0815]  // Itäkeskus
+                    ]
+                },
+                {
+                    desi: '500',
+                    dest: 'Munkkivuori',
+                    oper: 18, // Oy Pohjolan Liikenne Ab
+                    vehPool: [768, 812, 855],
+                    waypoints: [
+                        [60.2105, 25.0802], // Itäkeskus
+                        [60.1945, 25.0320], // Herttoniemi
+                        [60.1875, 24.9810], // Kalasatama
+                        [60.1885, 24.9550], // Sörnäinen
+                        [60.1985, 24.9335], // Pasila
+                        [60.1912, 24.9015], // Meilahti
+                        [60.2065, 24.8765]  // Munkkivuori
+                    ]
+                },
+                {
+                    desi: '510',
+                    dest: 'Herttoniemi (M)',
+                    oper: 22, // Nobina Finland Oy
+                    vehPool: [1108, 1495, 1560],
+                    waypoints: [
+                        [60.1658, 24.7385], // Matinkylä
+                        [60.1755, 24.8045], // Tapiola
+                        [60.1905, 24.8810], // Munkkiniemi
+                        [60.1912, 24.9015], // Meilahti
+                        [60.1985, 24.9335], // Pasila
+                        [60.1885, 24.9550], // Sörnäinen
+                        [60.1945, 25.0320]  // Herttoniemi
+                    ]
+                },
+                {
+                    desi: '570',
+                    dest: 'Mellunmäki (M)',
+                    oper: 12, // Koiviston Auto Helsinki Oy
+                    vehPool: [1824, 1890, 2015],
+                    waypoints: [
+                        [60.3172, 24.9633], // Lentoasema
+                        [60.2925, 25.0385], // Tikkurila
+                        [60.2745, 25.0815], // Hakunila
+                        [60.2540, 25.1025], // Rajakylä
+                        [60.2392, 25.1065]  // Mellunmäki
+                    ]
+                },
+                {
+                    desi: '600',
+                    dest: 'Lentoasema',
+                    oper: 18, // Oy Pohjolan Liikenne Ab
+                    vehPool: [790, 884, 945],
+                    waypoints: [
+                        [60.1712, 24.9414], // Rautatientori
+                        [60.1795, 24.9502], // Hakaniemi
+                        [60.1985, 24.9615], // Vallila
+                        [60.2185, 24.9565], // Käpylä
+                        [60.2512, 24.9635], // Pakila
+                        [60.2925, 24.9630], // Aviapolis
+                        [60.3172, 24.9633]  // Lentoasema
+                    ]
+                },
+                {
+                    desi: '200',
+                    dest: 'Espoon keskus',
+                    oper: 22, // Nobina Finland Oy
+                    vehPool: [1412, 815, 1582],
+                    waypoints: [
+                        [60.1718, 24.9385], // Elielinaukio
+                        [60.1845, 24.9225], // Töölö
+                        [60.1912, 24.9015], // Meilahti
+                        [60.2065, 24.8765], // Munkkivuori
+                        [60.2215, 24.8620], // Pitäjänmäki
+                        [60.2055, 24.8132], // Leppävaara
+                        [60.2052, 24.6565]  // Espoon keskus
+                    ]
+                },
+                {
+                    desi: '70',
+                    dest: 'Malmi',
+                    oper: 18, // Oy Pohjolan Liikenne Ab
+                    vehPool: [635, 418, 692],
+                    waypoints: [
+                        [60.1695, 24.9335], // Kamppi
+                        [60.1712, 24.9414], // Rautatientori
+                        [60.1795, 24.9502], // Hakaniemi
+                        [60.1985, 24.9615], // Vallila
+                        [60.2285, 24.9850], // Pihlajamäki
+                        [60.2512, 25.0115]  // Malmi
+                    ]
+                },
+                {
+                    desi: '20',
+                    dest: 'Munkkivuori',
+                    oper: 12, // Koiviston Auto Helsinki Oy
+                    vehPool: [1725, 1764, 1388],
+                    waypoints: [
+                        [60.1625, 24.9215], // Eira
+                        [60.1695, 24.9335], // Kamppi
+                        [60.1795, 24.9265], // Etu-Töölö
+                        [60.1885, 24.9165], // Taka-Töölö
+                        [60.1945, 24.8965], // Meilahti
+                        [60.2065, 24.8765]  // Munkkivuori
+                    ]
+                },
+                {
+                    desi: '40',
+                    dest: 'Kannelmäki',
+                    oper: 12, // Koiviston Auto Helsinki Oy
+                    vehPool: [1545, 1742, 1612],
+                    waypoints: [
+                        [60.1718, 24.9385], // Elielinaukio
+                        [60.1845, 24.9225], // Töölö
+                        [60.1985, 24.9110], // Ruskeasuo
+                        [60.2248, 24.8995], // Haaga
+                        [60.2445, 24.8765]  // Kannelmäki
+                    ]
+                },
+                {
+                    desi: '560',
+                    dest: 'Rastila (M)',
+                    oper: 30, // Savonlinja Oy
+                    vehPool: [734, 562, 810],
+                    waypoints: [
+                        [60.2615, 24.8535], // Myyrmäki
+                        [60.2512, 24.9215], // Paloheinä
+                        [60.2512, 25.0115], // Malmi
+                        [60.2392, 25.1065], // Mellunmäki
+                        [60.2055, 25.1215]  // Rastila
+                    ]
+                }
+            ];
+
+            const sampleDelays = [-245, -180, -135, -95, -72, -40, -15, 0, 12, 28, 75, 110, -210, -85, 5, -150];
+            state.demoBuses = [];
+
+            routes.forEach((route, rIdx) => {
+                route.vehPool.forEach((vehNum, b) => {
+                    const segIdx = Math.floor(((b + 0.25) / route.vehPool.length) * (route.waypoints.length - 1));
+                    const progress = Math.random();
+                    const dl = sampleDelays[(rIdx * 3 + b) % sampleDelays.length];
+
+                    state.demoBuses.push({
+                        id: `${route.oper}_${vehNum}`,
+                        oper: route.oper,
+                        veh: vehNum,
+                        desi: route.desi,
+                        destination: route.dest,
+                        waypoints: route.waypoints,
+                        segIdx: segIdx,
+                        progress: progress,
+                        direction: 1,
+                        dl: dl,
+                        stop: `H${2100 + rIdx * 30 + b}`
+                    });
+                });
+            });
+
+            function stepDemoSimulation() {
+                const now = Date.now();
+                for (const db of state.demoBuses) {
+                    const p1 = db.waypoints[db.segIdx];
+                    const p2 = db.waypoints[db.segIdx + db.direction];
+
+                    const dLat = p2[0] - p1[0];
+                    const dLon = p2[1] - p1[1];
+                    const dist = Math.sqrt(dLat * dLat + dLon * dLon) || 0.001;
+
+                    const step = 0.00026 / dist;
+                    db.progress += step;
+
+                    if (db.progress >= 1) {
+                        db.progress = 0;
+                        db.segIdx += db.direction;
+                        if (db.segIdx >= db.waypoints.length - 1) {
+                            db.segIdx = db.waypoints.length - 1;
+                            db.direction = -1;
+                        } else if (db.segIdx <= 0) {
+                            db.segIdx = 0;
+                            db.direction = 1;
+                        }
+                    }
+
+                    const curP1 = db.waypoints[db.segIdx];
+                    const curP2 = db.waypoints[db.segIdx + db.direction];
+                    const lat = curP1[0] + (curP2[0] - curP1[0]) * db.progress;
+                    const long = curP1[1] + (curP2[1] - curP1[1]) * db.progress;
+
+                    const angleRad = Math.atan2(curP2[1] - curP1[1], curP2[0] - curP1[0]);
+                    const hdg = (angleRad * 180 / Math.PI + 360) % 360;
+
+                    if (Math.random() < 0.15) {
+                        db.dl += Math.floor(Math.random() * 5) - 2;
+                    }
+                    const spdKmh = Math.round(28 + Math.sin(now / 4000 + db.veh) * 14);
+
+                    upsertBusTelemetry(db.id, {
+                        oper: db.oper,
+                        veh: db.veh,
+                        desi: db.desi,
+                        destination: db.destination,
+                        lat: lat,
+                        long: long,
+                        hdg: hdg,
+                        spdKmh: Math.max(5, spdKmh),
+                        dl: db.dl,
+                        stop: db.stop
+                    });
+                }
+            }
+
+            stepDemoSimulation();
+            syncAllMarkersVisibility();
+            state.demoInterval = setInterval(stepDemoSimulation, 1000);
+        }
+
+        // Vanhentuneiden live-bussien siivous (45 s)
+        setInterval(() => {
+            if (state.connectionMode === 'demo') return;
+            const now = Date.now();
+            for (const [busId, bus] of state.buses.entries()) {
+                if (now - bus.lastSeen > 45000) {
+                    state.buses.delete(busId);
+                    const marker = state.markers.get(busId);
+                    if (marker) {
+                        map.removeLayer(marker);
+                        state.markers.delete(busId);
+                    }
+                    if (state.selectedBusId === busId) {
+                        closeDetailCard();
+                    }
+                }
+            }
+        }, 5000);
+
+        // HAKUKENTÄN JA SUODATTIMIEN TAPAHTUMAKUUNTELIJAT
+        elSearchInput.addEventListener('input', (e) => {
+            state.searchQuery = e.target.value;
+            elClearSearch.classList.toggle('hidden', state.searchQuery.length === 0);
+            syncAllMarkersVisibility();
+        });
+
+        elSearchInput.addEventListener('focus', () => {
+            renderSearchDropdownAndCounters();
+        });
+
+        elSearchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const matched = getFilteredBuses();
+                if (matched.length > 0) {
+                    const sorted = matched.slice().sort((a, b) => {
+                        const lineCmp = String(a.desi).localeCompare(String(b.desi), 'fi', { numeric: true });
+                        if (lineCmp !== 0) return lineCmp;
+                        return Number(a.veh) - Number(b.veh);
+                    });
+                    focusAndSelectBus(sorted[0].id);
+                    elSearchDropdown.classList.add('hidden');
+                }
+            } else if (e.key === 'Escape') {
+                elSearchDropdown.classList.add('hidden');
+                elSearchInput.blur();
+            }
+        });
+
+        elClearSearch.addEventListener('click', () => {
+            elSearchInput.value = '';
+            state.searchQuery = '';
+            elClearSearch.classList.add('hidden');
+            syncAllMarkersVisibility();
+            elSearchInput.focus();
+        });
+
+        document.addEventListener('click', (e) => {
+            const container = document.getElementById('search-container');
+            if (container && !container.contains(e.target)) {
+                elSearchDropdown.classList.add('hidden');
+            }
+        });
+
+        document.querySelectorAll('.filter-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.filter-btn').forEach((b) => {
+                    b.classList.remove('active', 'bg-hsl-blue', 'text-white', 'shadow-sm');
+                    b.classList.add('text-slate-600', 'dark:text-slate-300', 'hover:bg-slate-100', 'dark:hover:bg-slate-800');
+                });
+                btn.classList.add('active', 'bg-hsl-blue', 'text-white', 'shadow-sm');
+                btn.classList.remove('text-slate-600', 'dark:text-slate-300', 'hover:bg-slate-100', 'dark:hover:bg-slate-800');
+                state.scheduleFilter = btn.dataset.filter;
+                syncAllMarkersVisibility();
+            });
+        });
+
+        document.getElementById('close-detail-btn').addEventListener('click', closeDetailCard);
+
+        elFollowBtn.addEventListener('click', () => {
+            state.followSelected = !state.followSelected;
+            updateFollowButtonUI();
+            if (state.followSelected && state.selectedBusId) {
+                const bus = state.buses.get(state.selectedBusId);
+                if (bus) {
+                    map.flyTo([bus.currentLat, bus.currentLng], Math.max(map.getZoom(), 14), {
+                        animate: true,
+                        duration: 0.6
+                    });
+                }
+            }
+        });
+
+        elToggleDemoBtn.addEventListener('click', () => {
+            enableDemoSimulation('Demo-tila käytössä (live-simulaatio)');
+            showToast('Demo-tila käynnistetty! Klikkaa bussia tai kokeile hakua.');
+        });
+
+        elRetryLiveBtn.addEventListener('click', () => {
+            startLiveConnection();
+        });
+
+        // Tietoa-modaali
+        const elInfoModal = document.getElementById('info-modal');
+        document.getElementById('info-btn').addEventListener('click', () => {
+            elInfoModal.classList.remove('hidden');
+            elInfoModal.classList.add('flex');
+        });
+        const closeInfoModal = () => {
+            elInfoModal.classList.add('hidden');
+            elInfoModal.classList.remove('flex');
+        };
+        document.getElementById('close-info-btn').addEventListener('click', closeInfoModal);
+        document.getElementById('ok-info-btn').addEventListener('click', closeInfoModal);
+        elInfoModal.addEventListener('click', (e) => {
+            if (e.target === elInfoModal) closeInfoModal();
+        });
+
+        // Oma sijainti
+        document.getElementById('locate-btn').addEventListener('click', () => {
+            if (!navigator.geolocation) {
+                showToast('Selaimesi ei tue paikannusta.');
+                return;
+            }
+            showToast('Haetaan sijaintia...');
+            navigator.geolocation.getCurrentPosition(
+                (pos) => {
+                    const { latitude, longitude } = pos.coords;
+                    map.flyTo([latitude, longitude], 14, { animate: true, duration: 0.8 });
+                    if (state.userLocationMarker) {
+                        state.userLocationMarker.setLatLng([latitude, longitude]);
+                    } else {
+                        const userIcon = L.divIcon({
+                            className: 'bus-div-icon',
+                            html: `<div class="w-4 h-4 rounded-full bg-sky-500 border-2 border-white shadow-lg ring-4 ring-sky-500/30"></div>`,
+                            iconSize: [16, 16],
+                            iconAnchor: [8, 8]
+                        });
+                        state.userLocationMarker = L.marker([latitude, longitude], { icon: userIcon }).addTo(map);
+                    }
+                },
+                () => {
+                    showToast('Sijainnin haku epäonnistui. Tarkista sijaintiluvat.');
+                },
+                { enableHighAccuracy: true, timeout: 8000 }
+            );
+        });
+
+        // Tumma / Vaalea karttateema
+        document.getElementById('theme-btn').addEventListener('click', () => {
+            state.isDarkMap = !state.isDarkMap;
+            document.documentElement.classList.toggle('dark', state.isDarkMap);
+            document.getElementById('theme-icon-moon').classList.toggle('hidden', state.isDarkMap);
+            document.getElementById('theme-icon-sun').classList.toggle('hidden', !state.isDarkMap);
+        });
+
+        // Sovelluksen käynnistys
+        window.addEventListener('DOMContentLoaded', () => {
+            initMap();
+            requestAnimationFrame(animationLoop);
+            startLiveConnection();
+        });
+    </script>
+</body>
+</html>
